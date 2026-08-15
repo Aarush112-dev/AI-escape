@@ -1,607 +1,655 @@
 import * as THREE from 'three';
+import * as CANNON from 'cannon-es';
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
-import * as CANNON from 'cannon-es';
+import { LevelManager } from './LevelManager.js';
 
-// --- Save/Load Data ---
-let gameData = {
-    powerRestored: false,
-    terminalUnlocked: false,
-    hasAccessCard: false,
-    levelComplete: false
-};
+// ══════════════════════════════════════════════
+//  SAVE / LOAD
+// ══════════════════════════════════════════════
+const SAVE_KEY = 'neural_escape_v2';
+
+function defaultSave() {
+    return {
+        currentLevel: 1,
+        completedLevels: [],
+        inventory: [],
+        // Level 1
+        l1_powerRestored: false, l1_terminalUnlocked: false, l1_levelComplete: false,
+        // Level 2
+        l2_breakersSet: [false, false, false], l2_ventOpen: false, l2_levelComplete: false,
+        // Level 3
+        l3_masterUnlocked: false, l3_levelComplete: false,
+        // Level 4
+        l4_correctOrb: -1, l4_levelComplete: false,
+        // Level 5
+        l5_northOpen: false, l5_eastOpen: false, l5_southOpen: false, l5_westOpen: false,
+        l5_cabinetOpen: false, l5_levelComplete: false,
+        // Level 6
+        l6_gearsAligned: false, l6_levelComplete: false,
+        // Level 7
+        l7_r1_powered: false, l7_r2_powered: false, l7_r3_powered: false,
+        l7_boxOpen: false, l7_dataRouted: false, l7_levelComplete: false,
+        // Level 8
+        l8_reactorStable: false, l8_levelComplete: false,
+        // AI tracker
+        totalHints: 0, totalFailedAttempts: 0, secretsFound: 0,
+    };
+}
+
+
+let gameData = defaultSave();
 
 function loadGame() {
-    const saved = localStorage.getItem('neural_escape_save');
-    if (saved) {
-        try {
-            const data = JSON.parse(saved);
-            Object.assign(gameData, data);
-        } catch(e) {}
-    }
+    try {
+        const raw = localStorage.getItem(SAVE_KEY);
+        if (raw) Object.assign(gameData, JSON.parse(raw));
+    } catch(e) { console.warn('Save load failed', e); }
 }
 function saveGame() {
-    localStorage.setItem('neural_escape_save', JSON.stringify(gameData));
+    localStorage.setItem(SAVE_KEY, JSON.stringify(gameData));
+}
+function newGame() {
+    gameData = defaultSave();
+    localStorage.removeItem(SAVE_KEY);
 }
 
-// --- Global Variables ---
+function resetLevelState(levelNum) {
+    const defaultData = defaultSave();
+    const prefix = `l${levelNum}_`;
+    for (const key in defaultData) {
+        if (key.startsWith(prefix)) {
+            gameData[key] = defaultData[key];
+        }
+    }
+}
+
+// ══════════════════════════════════════════════
+//  ENGINE GLOBALS
+// ══════════════════════════════════════════════
 let camera, scene, renderer, composer;
 let controls;
 let world;
 let lastTime = performance.now();
+let audioCtx = null;
 
-// Interaction System
 const raycaster = new THREE.Raycaster();
-const interactableObjects = [];
-let currentInteractable = null;
+raycaster.far = 4;
 
-// Physics Objects
-const physicsObjects = []; 
+// Shared arrays — LevelManager clears & repopulates these on level load
+const interactableObjects = [];   // { mesh, label, onInteract, inspectData? }
+const physicsObjects = [];        // { mesh, body }
 
 // Player
 let playerBody;
-const velocity = new THREE.Vector3();
 const direction = new THREE.Vector3();
 let moveForward = false, moveBackward = false, moveLeft = false, moveRight = false, canJump = false;
 
-// UI Elements
-const mainMenu = document.getElementById('main-menu');
-const btnStart = document.getElementById('btn-start');
-const crosshair = document.getElementById('crosshair');
-const interactionPrompt = document.getElementById('interaction-prompt');
-const subtitleBox = document.getElementById('subtitle-box');
-const inputOverlay = document.getElementById('input-overlay');
-const codeDisplay = document.getElementById('code-display');
-const inventoryBar = document.getElementById('inventory-bar');
-const completionScreen = document.getElementById('completion-screen');
-
-// Puzzle Elements
-let mainDoor, mainDoorBody;
-let terminalScreenMat;
-let safeObject = null;
-let keycardObject = null;
-let currentInputCode = "";
+// Interaction state
+let currentInteractable = null;
 let isEnteringCode = false;
+let isInspecting = false;
+let currentInputCode = '';
+let currentCodeLength = 4;
+let currentCodeAnswer = '';
+let onCodeSuccess = null;
 
-// Audio System (Synthesized)
-let audioCtx;
-function playBeep(freq, type, duration) {
+// Level Manager
+const levelManager = new LevelManager();
+
+// ══════════════════════════════════════════════
+//  UI ELEMENTS
+// ══════════════════════════════════════════════
+const mainMenu         = document.getElementById('main-menu');
+const btnStart         = document.getElementById('btn-start');
+const btnLevelSelect   = document.getElementById('btn-level-select');
+const levelSelectScreen= document.getElementById('level-select-screen');
+const levelGrid        = document.getElementById('level-grid');
+const btnLevelSelectBack = document.getElementById('btn-level-select-back');
+const crosshair        = document.getElementById('crosshair');
+const interactionPrompt= document.getElementById('interaction-prompt');
+const subtitleBox      = document.getElementById('subtitle-box');
+const inputOverlay     = document.getElementById('input-overlay');
+const terminalTitle    = document.getElementById('terminal-title');
+const codeDisplay      = document.getElementById('code-display');
+const overlayInstruction = document.getElementById('overlay-instruction');
+const inventoryBar     = document.getElementById('inventory-bar');
+const completionScreen = document.getElementById('completion-screen');
+const btnNextLevel     = document.getElementById('btn-next-level');
+const inspectionOverlay= document.getElementById('inspection-overlay');
+const inspectionTitle  = document.getElementById('inspection-title');
+const inspectionText   = document.getElementById('inspection-text');
+const levelNumberEl    = document.getElementById('level-number');
+const levelNameEl      = document.getElementById('level-name');
+const objectiveTextEl  = document.getElementById('objective-text');
+
+// ══════════════════════════════════════════════
+//  AUDIO (Synthesized Web Audio)
+// ══════════════════════════════════════════════
+function ensureAudio() {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+function playBeep(freq = 440, type = 'sine', duration = 0.15, vol = 0.08) {
     if (!audioCtx) return;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = type;
     osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
-    gain.gain.setValueAtTime(0.1, audioCtx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+    gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + duration);
     osc.connect(gain);
     gain.connect(audioCtx.destination);
     osc.start();
     osc.stop(audioCtx.currentTime + duration);
 }
-function playHeavySound() {
+function playSuccess() {
+    [600, 800, 1000].forEach((f, i) => setTimeout(() => playBeep(f, 'sine', 0.2, 0.1), i * 80));
+}
+function playError() {
+    playBeep(160, 'sawtooth', 0.3, 0.12);
+}
+function playHeavyDoor() {
     if (!audioCtx) return;
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
     osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(50, audioCtx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 1);
-    gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
-    gain.gain.linearRampToValueAtTime(0.01, audioCtx.currentTime + 1);
+    osc.frequency.setValueAtTime(60, audioCtx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 1.5);
+    gain.gain.setValueAtTime(0.25, audioCtx.currentTime);
+    gain.gain.linearRampToValueAtTime(0.001, audioCtx.currentTime + 1.5);
     osc.connect(gain);
     gain.connect(audioCtx.destination);
     osc.start();
-    osc.stop(audioCtx.currentTime + 1);
+    osc.stop(audioCtx.currentTime + 1.5);
 }
 
-// --- Initialization ---
-init();
-animate();
+// ══════════════════════════════════════════════
+//  UI HELPERS
+// ══════════════════════════════════════════════
+let subtitleTimeout = null;
+function showSubtitle(text, duration = 5000) {
+    subtitleBox.innerText = text;
+    subtitleBox.classList.add('visible');
+    if (subtitleTimeout) clearTimeout(subtitleTimeout);
+    subtitleTimeout = setTimeout(() => subtitleBox.classList.remove('visible'), duration);
+}
+
+function updateInventoryUI() {
+    inventoryBar.innerHTML = '';
+    const iconMap = { 'access_card': '💳', 'battery': '🔋', 'data_drive': '💾', 'wrench': '🔧', 'keycard_l2': '🗝️' };
+    if (gameData.inventory.length === 0) {
+        const slot = document.createElement('div');
+        slot.className = 'inventory-slot';
+        inventoryBar.appendChild(slot);
+        return;
+    }
+    for (const item of gameData.inventory) {
+        const slot = document.createElement('div');
+        slot.className = 'inventory-slot has-item';
+        slot.title = item;
+        slot.innerHTML = `<span class="item-icon">${iconMap[item] || '📦'}</span>`;
+        inventoryBar.appendChild(slot);
+    }
+}
+
+function hasItem(id) { return gameData.inventory.includes(id); }
+function addItem(id) {
+    if (!hasItem(id)) {
+        gameData.inventory.push(id);
+        saveGame();
+        updateInventoryUI();
+    }
+}
+function removeItem(id) {
+    const idx = gameData.inventory.indexOf(id);
+    if (idx > -1) {
+        gameData.inventory.splice(idx, 1);
+        saveGame();
+        updateInventoryUI();
+    }
+}
+
+function setLevelHUD(num, name, objective) {
+    levelNumberEl.innerText = num;
+    levelNameEl.innerText = name;
+    objectiveTextEl.innerText = objective;
+}
+
+// ══════════════════════════════════════════════
+//  TERMINAL / CODE INPUT
+// ══════════════════════════════════════════════
+function openTerminal(title, codeLen, answer, onSuccess) {
+    isEnteringCode = true;
+    currentInputCode = '';
+    currentCodeLength = codeLen;
+    currentCodeAnswer = answer;
+    onCodeSuccess = onSuccess;
+    terminalTitle.innerText = title || 'ENTER ACCESS CODE';
+    terminalTitle.style.color = 'var(--color-neon-purple)';
+    overlayInstruction.innerText = 'Click anywhere to cancel';
+    updateCodeDisplay();
+    controls.unlock();
+    inputOverlay.style.display = 'flex';
+    requestAnimationFrame(() => inputOverlay.classList.add('active'));
+}
+
+function closeTerminal(relock = true) {
+    isEnteringCode = false;
+    inputOverlay.classList.remove('active');
+    setTimeout(() => { inputOverlay.style.display = 'none'; }, 350);
+    if (relock) controls.lock();
+}
+
+function updateCodeDisplay() {
+    codeDisplay.innerText = currentInputCode.padEnd(currentCodeLength, '_');
+}
+
+function checkCode() {
+    if (currentInputCode === currentCodeAnswer) {
+        playSuccess();
+        terminalTitle.innerText = 'ACCESS GRANTED';
+        terminalTitle.style.color = '#0f0';
+        overlayInstruction.innerText = 'Click anywhere to resume';
+        if (onCodeSuccess) onCodeSuccess();
+    } else {
+        gameData.totalFailedAttempts++;
+        playError();
+        terminalTitle.innerText = 'ACCESS DENIED';
+        terminalTitle.style.color = '#f00';
+        setTimeout(() => {
+            if (!isEnteringCode) return;
+            currentInputCode = '';
+            updateCodeDisplay();
+            terminalTitle.innerText = currentCodeLength === 4 ? 'ENTER ACCESS CODE' : 'ENTER SEQUENCE';
+            terminalTitle.style.color = 'var(--color-neon-purple)';
+        }, 900);
+    }
+}
+
+// ══════════════════════════════════════════════
+//  INSPECTION SYSTEM
+// ══════════════════════════════════════════════
+function openInspection(title, text) {
+    isInspecting = true;
+    inspectionTitle.innerText = title;
+    inspectionText.innerText = text;
+    controls.unlock();
+    inspectionOverlay.style.display = 'flex';
+    requestAnimationFrame(() => inspectionOverlay.classList.add('active'));
+}
+
+function closeInspection(relock = true) {
+    isInspecting = false;
+    inspectionOverlay.classList.remove('active');
+    setTimeout(() => { inspectionOverlay.style.display = 'none'; }, 350);
+    if (relock) controls.lock();
+}
+
+// ══════════════════════════════════════════════
+//  LEVEL LOADING
+// ══════════════════════════════════════════════
+function loadLevel(levelIndex) {
+    // Clear any open UI
+    closeTerminal(false);
+    closeInspection(false);
+    completionScreen.classList.remove('active');
+    completionScreen.style.display = 'none';
+    crosshair.style.display = 'block';
+
+    const engine = {
+        scene, world, camera,
+        interactableObjects, physicsObjects,
+        gameData, saveGame,
+        defaultMaterial, playerBody,
+        controls, completionScreen, crosshair,
+        playBeep, playSuccess, playError, playHeavyDoor,
+        showSubtitle,
+        addItem, removeItem, hasItem,
+        updateInventoryUI,
+        openTerminal, closeTerminal,
+        openInspection, closeInspection,
+        spawnKeycard,
+        triggerLevelComplete,
+        setLevelHUD,
+    };
+
+    levelManager.loadLevel(engine, levelIndex);
+
+    // Relock mouse if needed (was unlocked for menus)
+    setTimeout(() => { if (!controls.isLocked) controls.lock(); }, 200);
+}
+
+function triggerLevelComplete(levelNum, levelDisplayName, stats) {
+    gameData.completedLevels = [...new Set([...(gameData.completedLevels || []), levelNum])];
+    saveGame();
+
+    setTimeout(() => {
+        controls.unlock();
+        document.getElementById('completion-level-name').innerText = levelDisplayName;
+        document.getElementById('completion-stats').innerText = stats;
+        completionScreen.style.display = 'flex';
+        requestAnimationFrame(() => completionScreen.classList.add('active'));
+        crosshair.style.display = 'none';
+    }, 2200);
+}
+
+// ══════════════════════════════════════════════
+//  KEYCARD SPAWN (shared helper)
+// ══════════════════════════════════════════════
+let keycardMesh = null;
+function spawnKeycard(x, y, z, itemId = 'access_card') {
+    if (keycardMesh) return;
+    const geo = new THREE.BoxGeometry(0.3, 0.05, 0.5);
+    const mat = new THREE.MeshStandardMaterial({ color: 0xb829ea, emissive: 0xb829ea, emissiveIntensity: 0.6 });
+    keycardMesh = new THREE.Mesh(geo, mat);
+    keycardMesh.position.set(x, y, z);
+    scene.add(keycardMesh);
+
+    interactableObjects.push({
+        mesh: keycardMesh,
+        label: '[E] PICK UP',
+        onInteract: () => {
+            scene.remove(keycardMesh);
+            const idx = interactableObjects.findIndex(o => o.mesh === keycardMesh);
+            if (idx > -1) interactableObjects.splice(idx, 1);
+            keycardMesh = null;
+            addItem(itemId);
+            playSuccess();
+            showSubtitle(`Picked up [${itemId.toUpperCase().replace('_',' ')}].`);
+        }
+    });
+
+    // Animate: hover bob
+    const startY = y;
+    function bob() {
+        if (!keycardMesh) return;
+        keycardMesh.position.y = startY + Math.sin(performance.now() * 0.002) * 0.07;
+        keycardMesh.rotation.y += 0.01;
+        requestAnimationFrame(bob);
+    }
+    bob();
+}
+
+// ══════════════════════════════════════════════
+//  PHYSICS MATERIAL (global)
+// ══════════════════════════════════════════════
+let defaultMaterial;
+
+// ══════════════════════════════════════════════
+//  INIT
+// ══════════════════════════════════════════════
+function updateMainMenuUI() {
+    if (gameData.currentLevel > 1 || (gameData.completedLevels && gameData.completedLevels.length > 0)) {
+        btnStart.innerText = 'CONTINUE';
+        btnLevelSelect.style.display = 'inline-block';
+    } else {
+        btnStart.innerText = 'INITIALISE';
+        btnLevelSelect.style.display = 'none';
+    }
+}
 
 function init() {
     loadGame();
     updateInventoryUI();
+    updateMainMenuUI();
+
+    // Level Select grid population moved to click handler
+
+
 
     scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x050505);
-    scene.fog = new THREE.FogExp2(0x050505, 0.05);
+    scene.background = new THREE.Color(0x07071a);  // Deep indigo, not black
+    scene.fog = new THREE.FogExp2(0x07071a, 0.03); // Less dense fog — more visible
 
-    camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 500);
 
+    // Physics world
     world = new CANNON.World({ gravity: new CANNON.Vec3(0, -9.82, 0) });
-    const defaultMaterial = new CANNON.Material('default');
-    const defaultContactMaterial = new CANNON.ContactMaterial(defaultMaterial, defaultMaterial, { friction: 0.1, restitution: 0.0 });
-    world.addContactMaterial(defaultContactMaterial);
+    defaultMaterial = new CANNON.Material('default');
+    const contact = new CANNON.ContactMaterial(defaultMaterial, defaultMaterial, { friction: 0.1, restitution: 0 });
+    world.addContactMaterial(contact);
 
+    // Renderer
     renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.toneMapping = THREE.ReinhardToneMapping;
+    renderer.toneMappingExposure = 1.8; // Brighter exposure = more vivid neons
     document.body.appendChild(renderer.domElement);
 
-    const renderScene = new RenderPass(scene, camera);
-    const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85);
-    bloomPass.threshold = 0; bloomPass.strength = 1.2; bloomPass.radius = 0.5;
+    // Post-processing
+    const renderPass = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(
+        new THREE.Vector2(window.innerWidth, window.innerHeight), 1.5, 0.4, 0.85
+    );
+    bloomPass.threshold = 0;
+    bloomPass.strength = 2.2;  // Much stronger bloom
+    bloomPass.radius    = 0.7; // Wider glow spread
     composer = new EffectComposer(renderer);
-    composer.addPass(renderScene);
+    composer.addPass(renderPass);
     composer.addPass(bloomPass);
 
+    // Pointer lock controls
     controls = new PointerLockControls(camera, document.body);
-
-    btnStart.addEventListener('click', () => {
-        if (!audioCtx) {
-            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        }
-        controls.lock();
-    });
+    scene.add(controls.getObject());
 
     controls.addEventListener('lock', () => {
         mainMenu.classList.remove('active');
-        if (!isEnteringCode && !gameData.levelComplete) crosshair.style.display = 'block';
+        if (!isEnteringCode && !isInspecting) crosshair.style.display = 'block';
     });
-
     controls.addEventListener('unlock', () => {
-        if (!isEnteringCode && !gameData.levelComplete) {
+        if (!isEnteringCode && !isInspecting && completionScreen.style.display === 'none') {
+            updateMainMenuUI();
             mainMenu.classList.add('active');
             crosshair.style.display = 'none';
         }
     });
 
-    scene.add(controls.getObject());
-
-    const onKeyDown = (event) => {
-        if (isEnteringCode) return; // Prevent movement while typing
-        switch (event.code) {
-            case 'ArrowUp': case 'KeyW': moveForward = true; break;
-            case 'ArrowLeft': case 'KeyA': moveLeft = true; break;
-            case 'ArrowDown': case 'KeyS': moveBackward = true; break;
-            case 'ArrowRight': case 'KeyD': moveRight = true; break;
-            case 'Space':
-                if (canJump) { playerBody.velocity.y = 5; canJump = false; }
-                break;
-        }
-        
-        if ((event.code === 'KeyE' || event.key.toLowerCase() === 'e') && currentInteractable && controls.isLocked) {
-            currentInteractable.onInteract();
-        }
-    };
-    const onKeyUp = (event) => {
-        if (isEnteringCode) return;
-        switch (event.code) {
-            case 'ArrowUp': case 'KeyW': moveForward = false; break;
-            case 'ArrowLeft': case 'KeyA': moveLeft = false; break;
-            case 'ArrowDown': case 'KeyS': moveBackward = false; break;
-            case 'ArrowRight': case 'KeyD': moveRight = false; break;
-        }
-    };
-
-    // Terminal Code Input Logic
-    document.addEventListener('keydown', (e) => {
-        if (isEnteringCode) {
-            if (e.key === 'Escape') {
-                closeTerminal(false);
-            } else if (e.key >= '0' && e.key <= '9' && !gameData.terminalUnlocked) {
-                playBeep(800, 'sine', 0.1);
-                if (currentInputCode.length < 4) currentInputCode += e.key;
-                updateCodeDisplay();
-                if (currentInputCode.length === 4) {
-                    checkCode();
-                }
-            } else if (e.key === 'Backspace' && !gameData.terminalUnlocked) {
-                currentInputCode = currentInputCode.slice(0, -1);
-                updateCodeDisplay();
-            }
-        }
-    });
-
-    inputOverlay.addEventListener('click', () => {
-        if (isEnteringCode) {
-            closeTerminal(true);
-        }
-    });
-
-    document.addEventListener('keydown', onKeyDown);
-    document.addEventListener('keyup', onKeyUp);
-
-    // Player Physics Body
-    const mass = 5;
-    const radius = 0.5;
-    const playerShape = new CANNON.Sphere(radius);
-    playerBody = new CANNON.Body({ mass: mass, material: defaultMaterial });
-    playerBody.addShape(playerShape);
+    // Player body
+    const sphere = new CANNON.Sphere(0.5);
+    playerBody = new CANNON.Body({ mass: 5, material: defaultMaterial });
+    playerBody.addShape(sphere);
     playerBody.position.set(0, 5, 0);
-    playerBody.linearDamping = 0.9;
+    playerBody.linearDamping = 0.95;
     playerBody.fixedRotation = true;
     playerBody.updateMassProperties();
-    
-    playerBody.addEventListener("collide", (e) => {
-        if(e.contact.ni.y > 0.5) canJump = true;
+    playerBody.addEventListener('collide', (e) => {
+        if (e.contact.ni.y > 0.5) canJump = true;
     });
     world.addBody(playerBody);
 
-    // Build Environment
-    createEnvironment(defaultMaterial);
-    
-    // Puzzles
-    createPhysicsBox(0, 2, -5, 1, defaultMaterial);
-    createTerminal(5, 1, 0);
-    createSafe(5, 0.5, 2);
-    createDoorPanel(9.5, 3, -1.5);
-    createHiddenCodeWall(); // Observation puzzle
-
-    // Lighting
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.1);
-    scene.add(ambientLight);
-    const pointLight = new THREE.PointLight(0xb829ea, 2, 20); // Neon purple
-    pointLight.position.set(0, 4, 0);
-    scene.add(pointLight);
-    const pointLight2 = new THREE.PointLight(0x00f3ff, 1.5, 15); // Neon blue
-    pointLight2.position.set(5, 2, -5);
-    scene.add(pointLight2);
-
-    window.addEventListener('resize', onWindowResize);
-}
-
-// --- Environment & Puzzle Setup ---
-
-function createEnvironment(physicsMaterial) {
-    const floorGeometry = new THREE.PlaneGeometry(20, 20);
-    const floorMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2, metalness: 0.8 });
-    const floorMesh = new THREE.Mesh(floorGeometry, floorMat);
-    floorMesh.rotation.x = -Math.PI / 2;
-    scene.add(floorMesh);
-
-    const floorShape = new CANNON.Plane();
-    const floorBody = new CANNON.Body({ mass: 0, material: physicsMaterial });
-    floorBody.addShape(floorShape);
-    floorBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
-    world.addBody(floorBody);
-
-    const gridHelper = new THREE.GridHelper(20, 20, 0xb829ea, 0x222222);
-    gridHelper.position.y = 0.01;
-    scene.add(gridHelper);
-    
-    createWall(0, 5, -10, 20, 10, 1, physicsMaterial); // North
-    createWall(0, 5, 10, 20, 10, 1, physicsMaterial);  // South
-    createWall(-10, 5, 0, 1, 10, 20, physicsMaterial); // West
-    
-    // East Wall with Doorway
-    createWall(10, 5, -5, 1, 10, 10, physicsMaterial);
-    createWall(10, 5, 5, 1, 10, 10, physicsMaterial);
-    createWall(10, 8.5, 0, 1, 3, 10, physicsMaterial);
-
-    // The Door
-    const doorGeo = new THREE.BoxGeometry(0.5, 7, 4);
-    const doorMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.8 });
-    mainDoor = new THREE.Mesh(doorGeo, doorMat);
-    mainDoor.position.set(10, 3.5, 0);
-    scene.add(mainDoor);
-
-    const doorShape = new CANNON.Box(new CANNON.Vec3(0.25, 3.5, 2));
-    mainDoorBody = new CANNON.Body({ mass: 0, type: CANNON.Body.KINEMATIC });
-    mainDoorBody.addShape(doorShape);
-    mainDoorBody.position.copy(mainDoor.position);
-    world.addBody(mainDoorBody);
-
-    if (gameData.levelComplete) {
-        mainDoor.position.y = -3.5;
-        mainDoorBody.position.copy(mainDoor.position);
-    }
-
-    // Pressure Plate (Puzzle 1: Restore Power)
-    const plateGeo = new THREE.BoxGeometry(2, 0.2, 2);
-    const plateMat = new THREE.MeshStandardMaterial({ color: gameData.powerRestored ? 0x00ff00 : 0xff0000, emissive: gameData.powerRestored ? 0x005500 : 0x550000 });
-    const plate = new THREE.Mesh(plateGeo, plateMat);
-    plate.position.set(0, 0.1, -5);
-    scene.add(plate);
-
-    const triggerShape = new CANNON.Box(new CANNON.Vec3(1, 0.5, 1));
-    const triggerBody = new CANNON.Body({ isTrigger: true });
-    triggerBody.addShape(triggerShape);
-    triggerBody.position.set(0, 0.5, -5);
-    world.addBody(triggerBody);
-
-    triggerBody.addEventListener("collide", (e) => {
-        if (!gameData.powerRestored) {
-            gameData.powerRestored = true;
-            plateMat.color.setHex(0x00ff00);
-            plateMat.emissive.setHex(0x005500);
-            terminalScreenMat.color.setHex(0x00f3ff);
-            playBeep(400, 'square', 0.5);
-            showSubtitle("AI: Auxiliary power restored to terminal.");
-            saveGame();
-        }
-    });
-}
-
-function createWall(x, y, z, width, height, depth, physicsMaterial) {
-    const geo = new THREE.BoxGeometry(width, height, depth);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x050505, metalness: 0.5 });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x, y, z);
-    scene.add(mesh);
-
-    const shape = new CANNON.Box(new CANNON.Vec3(width/2, height/2, depth/2));
-    const body = new CANNON.Body({ mass: 0, material: physicsMaterial });
-    body.addShape(shape);
-    body.position.copy(mesh.position);
-    world.addBody(body);
-}
-
-function createPhysicsBox(x, y, z, size, physicsMaterial) {
-    const geo = new THREE.BoxGeometry(size, size, size);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x00f3ff, emissive: 0x00f3ff, emissiveIntensity: 0.5 });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x, y, z);
-    scene.add(mesh);
-
-    const shape = new CANNON.Box(new CANNON.Vec3(size/2, size/2, size/2));
-    const body = new CANNON.Body({ mass: 1, material: physicsMaterial });
-    body.addShape(shape);
-    body.position.copy(mesh.position);
-    world.addBody(body);
-    physicsObjects.push({ mesh, body });
-}
-
-function createHiddenCodeWall() {
-    // Puzzle 2: Hidden code on the wall
-    const canvas = document.createElement('canvas');
-    canvas.width = 256; canvas.height = 128;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#050505'; ctx.fillRect(0, 0, 256, 128);
-    ctx.font = '40px Orbitron'; ctx.fillStyle = '#0ff'; ctx.fillText("4289", 70, 70);
-    
-    const texture = new THREE.CanvasTexture(canvas);
-    const mat = new THREE.MeshBasicMaterial({ map: texture, transparent: true, opacity: 0.5 });
-    const geo = new THREE.PlaneGeometry(2, 1);
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(-9.9, 2, 5); // Hidden in a corner
-    mesh.rotation.y = Math.PI / 2;
-    scene.add(mesh);
-}
-
-function createTerminal(x, y, z) {
-    const geo = new THREE.BoxGeometry(1, 2, 1);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.9 });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x, y, z);
-    scene.add(mesh);
-
-    const screenGeo = new THREE.PlaneGeometry(0.8, 0.6);
-    terminalScreenMat = new THREE.MeshBasicMaterial({ color: gameData.powerRestored ? 0x00f3ff : 0x330000 });
-    const screen = new THREE.Mesh(screenGeo, terminalScreenMat);
-    screen.position.set(x - 0.51, y + 0.5, z);
-    screen.rotation.y = -Math.PI / 2;
-    scene.add(screen);
-
-    const shape = new CANNON.Box(new CANNON.Vec3(0.5, 1, 0.5));
-    const body = new CANNON.Body({ mass: 0 });
-    body.addShape(shape);
-    body.position.copy(mesh.position);
-    world.addBody(body);
-
-    interactableObjects.push({
-        mesh: mesh,
-        onInteract: () => {
-            if (!gameData.powerRestored) {
-                showSubtitle("Terminal: [ERROR] INSUFFICIENT POWER.");
-                playBeep(200, 'sawtooth', 0.2);
-            } else if (gameData.terminalUnlocked) {
-                showSubtitle("Terminal: [SYSTEM UNLOCKED]. Safe open.");
-            } else {
-                openTerminal();
+    // ── Key input ──
+    document.addEventListener('keydown', (e) => {
+        // Terminal input
+        if (isEnteringCode) {
+            if (e.key >= '0' && e.key <= '9') {
+                playBeep(700, 'sine', 0.08);
+                if (currentInputCode.length < currentCodeLength) currentInputCode += e.key;
+                updateCodeDisplay();
+                if (currentInputCode.length === currentCodeLength) checkCode();
+            } else if (e.key === 'Backspace') {
+                currentInputCode = currentInputCode.slice(0, -1);
+                updateCodeDisplay();
             }
+            return;
+        }
+        // Inspection close
+        if (isInspecting) {
+            if (e.code === 'KeyE') closeInspection(true);
+            return;
+        }
+        // Movement
+        switch (e.code) {
+            case 'KeyW': case 'ArrowUp':    moveForward  = true; break;
+            case 'KeyS': case 'ArrowDown':  moveBackward = true; break;
+            case 'KeyA': case 'ArrowLeft':  moveLeft     = true; break;
+            case 'KeyD': case 'ArrowRight': moveRight    = true; break;
+            case 'Space':
+                if (canJump) { playerBody.velocity.y = 5.5; canJump = false; }
+                break;
+            case 'KeyE':
+                if (currentInteractable && controls.isLocked) {
+                    currentInteractable.onInteract();
+                }
+                break;
         }
     });
-}
-
-function createSafe(x, y, z) {
-    const geo = new THREE.BoxGeometry(1, 1, 1);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x111, metalness: 1 });
-    safeObject = new THREE.Mesh(geo, mat);
-    safeObject.position.set(x, y, z);
-    scene.add(safeObject);
-
-    if (gameData.terminalUnlocked && !gameData.hasAccessCard) {
-        spawnKeycard(x, y + 0.6, z);
-    }
-}
-
-function spawnKeycard(x, y, z) {
-    if (keycardObject) return;
-    const geo = new THREE.BoxGeometry(0.3, 0.05, 0.5);
-    const mat = new THREE.MeshStandardMaterial({ color: 0xb829ea, emissive: 0xb829ea, emissiveIntensity: 0.5 });
-    keycardObject = new THREE.Mesh(geo, mat);
-    keycardObject.position.set(x, y, z);
-    scene.add(keycardObject);
-
-    interactableObjects.push({
-        mesh: keycardObject,
-        onInteract: () => {
-            scene.remove(keycardObject);
-            gameData.hasAccessCard = true;
-            saveGame();
-            updateInventoryUI();
-            playBeep(600, 'sine', 0.1);
-            playBeep(800, 'sine', 0.2);
-            showSubtitle("Picked up [ACCESS CARD].");
-            
-            // Remove from interactables
-            const index = interactableObjects.findIndex(obj => obj.mesh === keycardObject);
-            if (index > -1) interactableObjects.splice(index, 1);
+    document.addEventListener('keyup', (e) => {
+        if (isEnteringCode || isInspecting) return;
+        switch (e.code) {
+            case 'KeyW': case 'ArrowUp':    moveForward  = false; break;
+            case 'KeyS': case 'ArrowDown':  moveBackward = false; break;
+            case 'KeyA': case 'ArrowLeft':  moveLeft     = false; break;
+            case 'KeyD': case 'ArrowRight': moveRight    = false; break;
         }
     });
-}
 
-function createDoorPanel(x, y, z) {
-    const geo = new THREE.BoxGeometry(0.1, 0.5, 0.5);
-    const mat = new THREE.MeshStandardMaterial({ color: 0xff0000, emissive: 0x550000 });
-    const panel = new THREE.Mesh(geo, mat);
-    panel.position.set(x, y, z);
-    scene.add(panel);
+    // Terminal overlay click-to-close
+    inputOverlay.addEventListener('click', () => { if (isEnteringCode) closeTerminal(true); });
 
-    interactableObjects.push({
-        mesh: panel,
-        onInteract: () => {
-            if (gameData.levelComplete) return;
-            if (gameData.hasAccessCard) {
-                mat.color.setHex(0x00ff00);
-                mat.emissive.setHex(0x005500);
-                playBeep(1000, 'square', 0.3);
-                showSubtitle("ACCESS GRANTED. Door opening.");
-                gameData.levelComplete = true;
-                saveGame();
-                playHeavySound();
-                setTimeout(() => {
-                    controls.unlock();
-                    completionScreen.style.display = 'flex';
-                    completionScreen.classList.add('active');
-                    crosshair.style.display = 'none';
-                    document.getElementById('completion-stats').innerText = "Status: Escaped\nPuzzles Solved: 3/3\nSecrets: 1/1";
-                }, 2000);
-            } else {
-                playBeep(150, 'sawtooth', 0.2);
-                showSubtitle("DOOR LOCKED. Requires ACCESS CARD.");
-            }
-        }
-    });
-}
+    // Inspection overlay click-to-close
+    inspectionOverlay.addEventListener('click', () => { if (isInspecting) closeInspection(true); });
 
-// --- Terminal Logic ---
-function openTerminal() {
-    isEnteringCode = true;
-    currentInputCode = "";
-    updateCodeDisplay();
-    document.getElementById('overlay-instruction').innerText = "Click anywhere to cancel";
-    controls.unlock();
-    inputOverlay.style.display = 'flex';
-    inputOverlay.classList.add('active');
-}
-
-function closeTerminal(fromClick = false) {
-    isEnteringCode = false;
-    inputOverlay.classList.remove('active');
-    setTimeout(() => { inputOverlay.style.display = 'none'; }, 300);
-    
-    if (fromClick) {
-        controls.lock();
-    } else {
-        mainMenu.classList.add('active');
-        crosshair.style.display = 'none';
-    }
-}
-
-function updateCodeDisplay() {
-    codeDisplay.innerText = currentInputCode.padEnd(4, '_');
-}
-
-function checkCode() {
-    if (currentInputCode === "4289") {
-        playBeep(1000, 'sine', 0.5);
-        inputOverlay.querySelector('h2').innerText = "ACCESS GRANTED";
-        inputOverlay.querySelector('h2').style.color = "#0f0";
-        document.getElementById('overlay-instruction').innerText = "Click anywhere to resume";
-        gameData.terminalUnlocked = true;
+    // Next level button
+    btnNextLevel.addEventListener('click', () => {
+        completionScreen.classList.remove('active');
+        completionScreen.style.display = 'none';
+        const next = gameData.currentLevel + 1;
+        gameData.currentLevel = next;
+        keycardMesh = null;
         saveGame();
-        showSubtitle("Terminal: Safe unlocked.");
-        spawnKeycard(5, 1.1, 2);
-    } else {
-        playBeep(200, 'sawtooth', 0.5);
-        inputOverlay.querySelector('h2').innerText = "ACCESS DENIED";
-        inputOverlay.querySelector('h2').style.color = "#f00";
-        setTimeout(() => {
-            if (!isEnteringCode) return;
-            currentInputCode = "";
-            updateCodeDisplay();
-            inputOverlay.querySelector('h2').innerText = "ENTER ACCESS CODE";
-            inputOverlay.querySelector('h2').style.color = "var(--color-neon-purple)";
-        }, 1000);
-    }
+        loadLevel(next);
+        controls.lock();
+    });
+
+    // Start / resume button
+    btnStart.addEventListener('click', () => {
+        ensureAudio();
+        controls.lock();
+        loadLevel(gameData.currentLevel || 1);
+    });
+
+    // Level select buttons
+    btnLevelSelect.addEventListener('click', () => {
+        // Populate Level Select Grid
+        levelGrid.innerHTML = '';
+        const maxUnlocked = gameData.currentLevel || 1;
+        for (let i = 1; i <= 8; i++) {
+            const btn = document.createElement('button');
+            btn.className = 'btn-level';
+            
+            const isUnlocked = i === 1 || 
+                               (gameData.completedLevels && gameData.completedLevels.includes(i - 1)) || 
+                               i <= maxUnlocked;
+
+            if (isUnlocked) {
+                btn.innerText = `LEVEL ${i}`;
+                btn.addEventListener('click', () => {
+                    resetLevelState(i);
+                    gameData.currentLevel = i;
+                    saveGame();
+                    levelSelectScreen.style.display = 'none';
+                    mainMenu.classList.remove('active');
+                    ensureAudio();
+                    controls.lock();
+                    loadLevel(i);
+                });
+            } else {
+                btn.classList.add('locked');
+                btn.innerHTML = `LEVEL ${i} <span style="font-size: 0.8rem; display:block;">LOCKED</span>`;
+            }
+            levelGrid.appendChild(btn);
+        }
+
+        mainMenu.classList.remove('active');
+        levelSelectScreen.style.display = 'flex';
+    });
+
+    btnLevelSelectBack.addEventListener('click', () => {
+        levelSelectScreen.style.display = 'none';
+        mainMenu.classList.add('active');
+    });
+
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        composer.setSize(window.innerWidth, window.innerHeight);
+    });
 }
 
-// --- UI & Game Loop ---
-function updateInventoryUI() {
-    inventoryBar.innerHTML = '';
-    const slot = document.createElement('div');
-    slot.className = 'inventory-slot' + (gameData.hasAccessCard ? ' has-item' : '');
-    if (gameData.hasAccessCard) {
-        slot.innerHTML = '<span class="item-icon">💳</span>';
-    }
-    inventoryBar.appendChild(slot);
-}
-
-function showSubtitle(text) {
-    subtitleBox.innerText = text;
-    subtitleBox.classList.add('visible');
-    setTimeout(() => { subtitleBox.classList.remove('visible'); }, 4000);
-}
-
-function onWindowResize() {
-    camera.aspect = window.innerWidth / window.innerHeight;
-    camera.updateProjectionMatrix();
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    composer.setSize(window.innerWidth, window.innerHeight);
-}
-
+// ══════════════════════════════════════════════
+//  GAME LOOP
+// ══════════════════════════════════════════════
 function animate() {
     requestAnimationFrame(animate);
 
-    const time = performance.now();
-    const delta = (time - lastTime) / 1000;
-    lastTime = time;
+    const now = performance.now();
+    const delta = Math.min((now - lastTime) / 1000, 0.05); // clamp delta
+    lastTime = now;
 
-    world.step(1/60, delta, 3);
+    world.step(1 / 60, delta, 3);
 
-    // Door animation
-    if (gameData.levelComplete && mainDoor.position.y > -3.5) {
-        mainDoor.position.y -= delta * 2;
-        mainDoorBody.position.copy(mainDoor.position);
-    }
-
-    for(let obj of physicsObjects) {
+    // Sync physics objects to Three.js meshes
+    for (const obj of physicsObjects) {
         obj.mesh.position.copy(obj.body.position);
         obj.mesh.quaternion.copy(obj.body.quaternion);
     }
 
-    if (controls.isLocked === true && !isEnteringCode) {
-        const speed = 5.0;
-        
-        direction.z = Number(moveForward) - Number(moveBackward);
-        direction.x = Number(moveRight) - Number(moveLeft);
-        direction.normalize();
+    // Run level-specific per-frame updates
+    if (levelManager.activeUpdateLoop) {
+        levelManager.activeUpdateLoop(delta, now);
+    }
 
-        const cameraDirection = controls.getDirection(new THREE.Vector3(0, 0, -1)).clone();
-        cameraDirection.y = 0; cameraDirection.normalize();
-        
-        const cameraRight = new THREE.Vector3().crossVectors(cameraDirection, new THREE.Vector3(0,1,0)).normalize();
+    // Player movement
+    if (controls.isLocked && !isEnteringCode && !isInspecting) {
+        direction.set(
+            Number(moveRight) - Number(moveLeft),
+            0,
+            Number(moveForward) - Number(moveBackward)
+        );
+        if (direction.lengthSq() > 0) direction.normalize();
 
-        const moveDirection = new THREE.Vector3()
-            .addScaledVector(cameraDirection, direction.z)
-            .addScaledVector(cameraRight, direction.x)
-            .normalize();
+        const camDir = controls.getDirection(new THREE.Vector3()).clone().setY(0).normalize();
+        const camRight = new THREE.Vector3().crossVectors(camDir, new THREE.Vector3(0, 1, 0)).normalize();
 
-        if (moveForward || moveBackward || moveLeft || moveRight) {
-            playerBody.velocity.x = moveDirection.x * speed;
-            playerBody.velocity.z = moveDirection.z * speed;
+        const speed = 5.5;
+        if (direction.z !== 0 || direction.x !== 0) {
+            const vel = camDir.multiplyScalar(direction.z * speed).add(camRight.multiplyScalar(direction.x * speed));
+            playerBody.velocity.x = vel.x;
+            playerBody.velocity.z = vel.z;
         } else {
             playerBody.velocity.x = 0;
             playerBody.velocity.z = 0;
         }
 
-        controls.getObject().position.copy(playerBody.position);
-        controls.getObject().position.y += 0.5;
+        // Sync camera to physics body
+        controls.getObject().position.set(
+            playerBody.position.x,
+            playerBody.position.y + 0.5,
+            playerBody.position.z
+        );
 
+        // Interaction raycasting
         raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-        const interactableMeshes = interactableObjects.map(obj => obj.mesh);
-        // Add true to check descendants if any
-        const intersects = raycaster.intersectObjects(interactableMeshes, true);
+        const meshes = interactableObjects.map(o => o.mesh).filter(Boolean);
+        const hits = raycaster.intersectObjects(meshes, true);
 
-        if (intersects.length > 0 && intersects[0].distance < 10) {
-            const intersectedMesh = intersects[0].object;
-            // Find which root mesh was intersected (in case it hit a child)
-            currentInteractable = interactableObjects.find(obj => obj.mesh === intersectedMesh || (obj.mesh.children && obj.mesh.children.includes(intersectedMesh)));
-            interactionPrompt.classList.add('visible');
+        if (hits.length > 0) {
+            const hitMesh = hits[0].object;
+            const found = interactableObjects.find(o =>
+                o.mesh === hitMesh || o.mesh.children?.includes(hitMesh)
+            );
+            if (found) {
+                currentInteractable = found;
+                interactionPrompt.innerText = found.label || '[E] INTERACT';
+                interactionPrompt.classList.add('visible');
+            } else {
+                currentInteractable = null;
+                interactionPrompt.classList.remove('visible');
+            }
         } else {
             currentInteractable = null;
             interactionPrompt.classList.remove('visible');
@@ -610,3 +658,9 @@ function animate() {
 
     composer.render();
 }
+
+// ══════════════════════════════════════════════
+//  START
+// ══════════════════════════════════════════════
+init();
+animate();
