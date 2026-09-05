@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#050817" />
+  <meta name="description" content="Neural Escape: a first-person cyberpunk puzzle game." />
+  <title>NEURAL ESCAPE // Complete Campaign</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <canvas id="game" aria-label="3D game view"></canvas>
+  <div id="scanlines"></div><div id="vignette"></div>
+  <main id="hud" class="hidden">
+    <div id="topbar"><div><small>SECTOR <span id="level-number">01</span></small><b id="level-name">AWAKENING CHAMBER</b></div><div id="timer">00:00</div></div>
+    <div id="objective"><small>CURRENT OBJECTIVE</small><span>Restore the chamber uplink</span></div>
+    <div id="crosshair">+</div><div id="prompt"></div>
+    <div id="ai"><div class="ai-orb"></div><div><small>WARDEN // FACILITY INTELLIGENCE</small><p id="ai-text"></p></div></div>
+    <div id="toast"></div>
+    <div id="quickbar"><button data-slot="0">1<br><span>EMPTY</span></button><button data-slot="1">2<br><span>EMPTY</span></button><button data-slot="2">3<br><span>EMPTY</span></button></div>
+  </main>
+
+  <section id="menu" class="panel show">
+    <div class="brand"><span>PROJECT // ORPHEUS</span><h1>NEURAL<br><i>ESCAPE</i></h1><p>A first-person AI containment mystery</p></div>
+    <div class="menu-actions">
+      <button id="continue" class="primary">CONTINUE</button><button id="new-game">NEW SIMULATION</button>
+      <button data-open="levels">LEVEL SELECT</button><button data-open="difficulty">DIFFICULTY</button><button data-open="achievements">ACHIEVEMENTS</button>
+      <button data-open="statistics">STATISTICS</button><button data-open="settings">SETTINGS</button><button id="credits">CREDITS</button>
+      <small>FULL CAMPAIGN // BUILD 1.0</small>
+    </div>
+  </section>
+
+  <section id="pause" class="panel modal"><div><small>SIMULATION SUSPENDED</small><h2>PAUSED</h2><button id="resume" class="primary">RESUME</button><button data-open="inventory">INVENTORY</button><button data-open="settings">SETTINGS</button><button id="save-quit">SAVE & EXIT</button></div></section>
+  <section id="inspect" class="panel modal"><div class="wide"><small>OBJECT ANALYSIS</small><h2 id="inspect-title"></h2><div id="inspect-model"></div><p id="inspect-copy"></p><button id="inspect-close" class="primary">RETURN</button></div></section>
+  <section id="inventory" class="panel modal"><div class="wide"><small>PERSONAL STORAGE</small><h2>INVENTORY</h2><div id="inventory-grid"></div><p id="inventory-detail">Select an item to inspect it. Compatible components can be assembled.</p><button id="combine">ASSEMBLE SELECTED</button><button class="back primary">RETURN</button></div></section>
+  <section id="settings" class="panel modal"><div class="wide"><small>SYSTEM CALIBRATION</small><h2>SETTINGS</h2><label>Mouse sensitivity <input id="sensitivity" type="range" min="0.3" max="2" step="0.1"></label><label>Field of view <input id="fov" type="range" min="65" max="100"></label><label>Brightness <input id="brightness" type="range" min="0.55" max="1.7" step="0.05"></label><label>Master volume <input id="volume" type="range" min="0" max="1" step="0.05"></label><label>Music volume <input id="music-volume" type="range" min="0" max="1" step="0.05"></label><label>Ambient volume <input id="ambient-volume" type="range" min="0" max="1" step="0.05"></label><label>Effects volume <input id="effects-volume" type="range" min="0" max="1" step="0.05"></label><label>Voice volume <input id="voice-volume" type="range" min="0" max="1" step="0.05"></label><label>Subtitle size <input id="subtitle-size" type="range" min="0.8" max="1.6" step="0.1"></label><label><input id="subtitles" type="checkbox"> Display dialogue subtitles</label><label><input id="reduced-motion" type="checkbox"> Reduced motion / flashing</label><label><input id="large-text" type="checkbox"> Large interface text</label><label><input id="colourblind" type="checkbox"> Shape-coded puzzle indicators</label><h3>KEY BINDINGS</h3><div id="binding-grid"></div><small id="binding-status">Select a control, then press a key.</small><button class="back primary">APPLY & RETURN</button></div></section>
+  <section id="levels" class="panel modal"><div class="wide"><small>FACILITY MAP</small><h2>LEVEL SELECT</h2><div id="level-grid"></div><button class="back primary">RETURN</button></div></section>
+  <section id="difficulty" class="panel modal"><div class="wide"><small>SIMULATION PARAMETERS</small><h2>DIFFICULTY</h2><div id="difficulty-grid"></div><button class="back primary">RETURN</button></div></section>
+  <section id="achievements" class="panel modal"><div class="wide"><small>BEHAVIOURAL RECORD</small><h2>ACHIEVEMENTS</h2><div id="achievement-grid"></div><button class="back primary">RETURN</button></div></section>
+  <section id="statistics" class="panel modal"><div class="wide"><small>WARDEN PLAYER MODEL</small><h2>STATISTICS</h2><div id="statistics-grid"></div><button class="back primary">RETURN</button></div></section>
+  <section id="terminal" class="panel modal"><div class="terminal-window"><header>NEURAL ROUTING CONSOLE <button id="terminal-close">×</button></header><div id="terminal-body"></div></div></section>
+  <section id="complete" class="panel modal"><div class="wide completion"><small>CHAMBER UNSEALED</small><h2>LEVEL COMPLETE</h2><div id="rank">A</div><div id="stats"></div><button id="replay">REPLAY LEVEL</button><button id="complete-menu" class="primary">RETURN TO MENU</button></div></section>
+  <div id="hint"><button id="hint-button">? REQUEST HINT</button><p id="hint-text"></p></div>
+  <aside id="photo-controls" class="hidden"><small>PHOTO MODE // P TO EXIT</small><label>FOV <input id="photo-fov" type="range" min="35" max="110" value="78"></label><label>DEPTH <input id="photo-dof" type="range" min="0" max="2" value="0" step="0.1"></label><label>FILTER <select id="photo-filter"><option value="none">NEUTRAL</option><option value="noir">NEON NOIR</option><option value="violet">VIOLET DREAM</option><option value="cold">CRYO BLUE</option></select></label><button id="photo-ui">HIDE CONTROLS</button><button id="photo-shot" class="primary">CAPTURE PNG</button></aside>
+  <script type="module" src="/game.js"></script>
+</body>
+</html>
